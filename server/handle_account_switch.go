@@ -62,7 +62,7 @@ func mergeRedirectQuery(redirect string, queryParams string) (string, error) {
 }
 
 func (s *Server) handleAccountSwitchPost(e echo.Context) error {
-	if !isSameOriginRequest(e) {
+	if !s.isSameOriginRequest(e) {
 		return e.JSON(http.StatusForbidden, map[string]string{"error": "Forbidden"})
 	}
 

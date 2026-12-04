@@ -21,6 +21,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"reflect"
@@ -124,7 +125,7 @@ func openLegacySpaceDB(t *testing.T) *gorm.DB {
 	if err := gdb.AutoMigrate(&legacySpaceRepo{}, &legacySpaceRecord{}, &legacySpaceWriter{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := gdb.Create(&legacySpaceRecord{Space: "at://did:plc:old/space/x/y", Author: "did:plc:old", Collection: "c", Rkey: "r", CID: "bafyold"}).Error; err != nil {
+	if err := gdb.Create(&legacySpaceRecord{Space: "at:space/did:plc:old/x/y", Author: "did:plc:old", Collection: "c", Rkey: "r", CID: "bafyold"}).Error; err != nil {
 		t.Fatal(err)
 	}
 	return gdb
@@ -157,7 +158,7 @@ func TestSpaceMigrateAfterFailedPlainMigration(t *testing.T) {
 			t.Fatalf("table for %T was not created", model)
 		}
 	}
-	rec := models.SpaceRecord{Uri: "at://x", Did: "did:plc:a", Space: "at://did:plc:a/space/t/s", Collection: "c", Rkey: "r", Cid: "bafy", Value: []byte{1}, RepoRev: "1", IndexedAt: "now"}
+	rec := models.SpaceRecord{Uri: "at://x", Did: "did:plc:a", Space: "at:space/did:plc:a/t/s", Collection: "c", Rkey: "r", Cid: "bafy", Value: []byte{1}, RepoRev: "1", IndexedAt: "now"}
 	if err := gdb.Create(&rec).Error; err != nil {
 		t.Fatalf("space_records unusable: %v", err)
 	}
@@ -222,7 +223,7 @@ func TestSpaceMigrateMovesLegacyTablesAside(t *testing.T) {
 	if err := gdb.Create(&models.SpaceUsedJti{Namespace: "delegation:did:plc:a", Jti: "j", ExpiresAt: 1}).Error; err != nil {
 		t.Fatalf("space_used_jtis unusable: %v", err)
 	}
-	rec := models.SpaceRecord{Uri: "at://x", Did: "did:plc:a", Space: "at://did:plc:a/space/t/s", Collection: "c", Rkey: "r", Cid: "bafy", Value: []byte{1}, RepoRev: "1", IndexedAt: "now"}
+	rec := models.SpaceRecord{Uri: "at://x", Did: "did:plc:a", Space: "at:space/did:plc:a/t/s", Collection: "c", Rkey: "r", Cid: "bafy", Value: []byte{1}, RepoRev: "1", IndexedAt: "now"}
 	if err := gdb.Create(&rec).Error; err != nil {
 		t.Fatalf("space_records unusable: %v", err)
 	}
@@ -256,8 +257,8 @@ func openSimplespaceDB(t *testing.T) *simplespaceFixtures {
 	for _, stmt := range []string{
 		`CREATE TABLE space_credential_recipients (did text NOT NULL, space text NOT NULL, service_did text NOT NULL, service_endpoint text NOT NULL, expires_at text NOT NULL, PRIMARY KEY (did, space, service_did))`,
 		`CREATE TABLE space_deleted_notification_retries (space text NOT NULL, service text NOT NULL, attempts integer NOT NULL, retry_at integer NOT NULL, expires_at integer NOT NULL, PRIMARY KEY (space, service))`,
-		`INSERT INTO space_credential_recipients VALUES ('did:plc:authority', 'at://did:plc:authority/space/x/managed-read', 'did:plc:syncer', 'https://syncer.example', '2026-10-23T00:00:00.000Z')`,
-		`INSERT INTO space_deleted_notification_retries VALUES ('at://did:plc:authority/space/x/managed-read', 'did:plc:syncer', 1, 1, 2)`,
+		`INSERT INTO space_credential_recipients VALUES ('did:plc:authority', 'at:space/did:plc:authority/x/managed-read', 'did:plc:syncer', 'https://syncer.example', '2026-10-23T00:00:00.000Z')`,
+		`INSERT INTO space_deleted_notification_retries VALUES ('at:space/did:plc:authority/x/managed-read', 'did:plc:syncer', 1, 1, 2)`,
 	} {
 		if err := gdb.Exec(stmt).Error; err != nil {
 			t.Fatalf("setup %q: %v", stmt, err)
@@ -269,7 +270,7 @@ func openSimplespaceDB(t *testing.T) *simplespaceFixtures {
 		appWrite  = "did:plc:writeapp#atproto_space"
 	)
 	spaceOf := func(skey string) string {
-		return "at://" + authority + "/space/com.example.group/" + skey
+		return "at:space/" + authority + "/com.example.group/" + skey
 	}
 	configs := []legacySimplespaceConfig{
 		// A managing app on the read side.
@@ -306,7 +307,7 @@ func openSimplespaceDB(t *testing.T) *simplespaceFixtures {
 }
 
 func (f *simplespaceFixtures) space(skey string) string {
-	return "at://did:plc:authority/space/com.example.group/" + skey
+	return "at:space/did:plc:authority/com.example.group/" + skey
 }
 
 // storedPolicies reads the migrated policies.
@@ -482,7 +483,7 @@ func TestSpaceMigrateSimplespaceWithoutConfigs(t *testing.T) {
 	if err := gdb.AutoMigrate(&legacySimplespaceMember{}); err != nil {
 		t.Fatal(err)
 	}
-	spaceURI := "at://did:plc:authority/space/com.example.group/no-config"
+	spaceURI := "at:space/did:plc:authority/com.example.group/no-config"
 	if err := gdb.Create(&legacySimplespaceMember{Did: "did:plc:authority", Space: spaceURI, MemberDid: "did:plc:one", Read: true, Write: true}).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -495,5 +496,88 @@ func TestSpaceMigrateSimplespaceWithoutConfigs(t *testing.T) {
 	var n int64
 	if err := gdb.Model(&models.MemberspaceMember{}).Where("space = ?", spaceURI).Count(&n).Error; err != nil || n != 1 {
 		t.Fatalf("member row did not survive the rename: n=%d err=%v", n, err)
+	}
+}
+
+// Space URIs stored by the alphas (at://{authority}/space/...) are rewritten
+// to at:space/{authority}/..., in plain columns and inside notice JSON, and
+// a second run changes nothing.
+func TestSpaceMigrateRewritesAlphaURIs(t *testing.T) {
+	gdb := openLegacySpaceDB(t)
+	if err := migrateSpaceTables(gdb, slog.Default()); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	old := "at://did:plc:alice/space/com.example.group/default"
+	want := "at:space/did:plc:alice/com.example.group/default"
+	rec := old + "/did:plc:bob/com.example.post/3k"
+	rows := []any{
+		&models.Space{Did: "did:plc:alice", Uri: old, Authority: "did:plc:alice", Type: "com.example.group", CreatedAt: "now"},
+		&models.SpaceRecord{Uri: rec, Did: "did:plc:bob", Space: old, Collection: "com.example.post", Rkey: "3k", Cid: "bafy", Value: []byte{1}, RepoRev: "1", IndexedAt: "now"},
+		&models.SpaceRecordOplog{Did: "did:plc:bob", Space: old, Rev: "1", Idx: 0, Action: "create", Uri: rec, Collection: "com.example.post", Rkey: "3k"},
+		&models.SpaceSyncerNotificationRetry{Space: old, Endpoint: "https://syncer.example", Token: "t", NoticeJson: `{"space":"` + old + `"}`, Attempts: 1, RetryAt: 1, ExpiresAt: 2},
+	}
+	for _, r := range rows {
+		if err := gdb.Create(r).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := migrateSpaceTables(gdb, slog.Default()); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+	}
+
+	var sp models.Space
+	if err := gdb.First(&sp).Error; err != nil || sp.Uri != want {
+		t.Fatalf("space uri = %q, %v", sp.Uri, err)
+	}
+	var r models.SpaceRecord
+	if err := gdb.First(&r).Error; err != nil || r.Space != want || r.Uri != want+"/did:plc:bob/com.example.post/3k" {
+		t.Fatalf("record = %q in %q, %v", r.Uri, r.Space, err)
+	}
+	var op models.SpaceRecordOplog
+	if err := gdb.First(&op).Error; err != nil || op.Space != want || op.Uri != r.Uri {
+		t.Fatalf("oplog = %q in %q, %v", op.Uri, op.Space, err)
+	}
+	var n models.SpaceSyncerNotificationRetry
+	if err := gdb.First(&n).Error; err != nil || n.Space != want || n.NoticeJson != `{"space":"`+want+`"}` {
+		t.Fatalf("notice = %q in %q, %v", n.NoticeJson, n.Space, err)
+	}
+}
+
+// The URI rewrite runs at startup, before the server listens, so it has to
+// finish quickly on a real PDS. Rewriting one distinct URI at a time scans
+// space_record_oplogs (whose uri column has no index) once per record: on a
+// PDS with ~100k oplog entries that took hours and kept the server down.
+func TestSpaceMigrateRewritesManyAlphaURIsQuickly(t *testing.T) {
+	gdb := openLegacySpaceDB(t)
+	if err := migrateSpaceTables(gdb, slog.Default()); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	const n = 20000
+	old := "at://did:plc:alice/space/com.example.group/default"
+	ops := make([]models.SpaceRecordOplog, n)
+	for i := range ops {
+		rkey := fmt.Sprintf("3k%06d", i)
+		ops[i] = models.SpaceRecordOplog{Did: "did:plc:bob", Space: old, Rev: rkey, Action: "create", Uri: old + "/did:plc:bob/com.example.post/" + rkey, Collection: "com.example.post", Rkey: rkey}
+	}
+	if err := gdb.CreateInBatches(ops, 500).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	if err := migrateSpaceTables(gdb, slog.Default()); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("rewriting %d oplog URIs took %v", n, took)
+	}
+	var left int64
+	if err := gdb.Model(&models.SpaceRecordOplog{}).Where("uri LIKE ? OR space LIKE ?", "at://%", "at://%").Count(&left).Error; err != nil || left != 0 {
+		t.Fatalf("%d oplog rows still in the alpha form (%v)", left, err)
+	}
+	var op models.SpaceRecordOplog
+	if err := gdb.Where("rkey = ?", "3k000042").First(&op).Error; err != nil || op.Uri != "at:space/did:plc:alice/com.example.group/default/did:plc:bob/com.example.post/3k000042" || op.Space != "at:space/did:plc:alice/com.example.group/default" {
+		t.Fatalf("oplog = %q in %q, %v", op.Uri, op.Space, err)
 	}
 }

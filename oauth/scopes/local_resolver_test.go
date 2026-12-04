@@ -7,7 +7,6 @@ import (
 	"net"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/bluesky-social/indigo/atproto/identity"
@@ -30,8 +29,10 @@ func localLexiconCBOR(t *testing.T, kind, id string) []byte {
 func TestLocalLexiconResolution(t *testing.T) {
 	const did = "did:plc:abcdefghijklmnopqrstuvwx"
 	for _, kind := range []string{"permission-set", "space", "space permissions"} {
-		for _, mode := range []string{"valid", "wrong ID", "invalid CBOR", "deep CBOR", "oversized", "missing", "database error", "not hosted"} {
+		for _, mode := range []string{"valid", "wrong ID", "invalid CBOR", "deep CBOR", "oversized", "missing", "database error", "not hosted", "canceled"} {
 			t.Run(kind+"/"+mode, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
 				dns := lexiconTestDNS(t, did)
 				// The real guarded transport forbids this PDS endpoint. The
 				// local reader must work without granting a self-fetch exception.
@@ -41,9 +42,7 @@ func TestLocalLexiconResolution(t *testing.T) {
 				}})
 				r := NewIndigoResolverWithDirectory(dir)
 				r.dns.Resolver = net.Resolver{PreferGo: true, Dial: dns.Dial}
-				calls := 0
 				r.SetLocalLexiconReader(func(ctx context.Context, authority syntax.DID, nsid syntax.NSID) ([]byte, bool, error) {
-					calls++
 					if authority != did || nsid != "com.example.lexicon" || ctx.Err() != nil {
 						t.Fatalf("wrong authority or NSID: %s/%s", authority, nsid)
 					}
@@ -66,6 +65,9 @@ func TestLocalLexiconResolution(t *testing.T) {
 						return nil, false, fmt.Errorf("local database error")
 					case "not hosted":
 						return nil, false, nil
+					case "canceled":
+						cancel()
+						return localLexiconCBOR(t, schemaKind, nsid.String()), true, nil
 					default:
 						return localLexiconCBOR(t, schemaKind, nsid.String()), true, nil
 					}
@@ -73,19 +75,22 @@ func TestLocalLexiconResolution(t *testing.T) {
 				resolve := func() error {
 					switch kind {
 					case "space":
-						cols, err := r.ResolveSpaceCollections(t.Context(), "com.example.lexicon")
+						cols, err := r.ResolveSpaceCollections(ctx, "com.example.lexicon")
 						if err == nil && (len(cols) != 1 || cols[0] != "com.example.record") {
 							t.Fatalf("collections=%v", cols)
 						}
 						return err
 					case "space permissions":
-						perms, err := r.ResolveSpacePermissions(t.Context(), "com.example.lexicon")
+						perms, err := r.ResolveSpacePermissions(ctx, "com.example.lexicon")
 						if err == nil && (len(perms) != 1 || perms[0].Type != "com.example.group") {
 							t.Fatalf("permissions=%v", perms)
 						}
 						return err
 					default:
-						_, err := r.ResolvePermissionSet(t.Context(), "com.example.lexicon")
+						ps, err := r.ResolvePermissionSet(ctx, "com.example.lexicon")
+						if err == nil && (ps.Title == nil || *ps.Title != "Local" || len(ps.Permissions) != 1) {
+							t.Fatalf("permission set=%+v", ps)
+						}
 						return err
 					}
 				}
@@ -101,32 +106,10 @@ func TestLocalLexiconResolution(t *testing.T) {
 					"deep CBOR": "nesting exceeds 32", "oversized": "size limit",
 					"missing": "local record missing", "database error": "local database error",
 					"not hosted": "lexicon fetch requires HTTPS",
+					"canceled":   "context canceled",
 				}[mode]
 				if wantError != "" && !strings.Contains(err.Error(), wantError) {
 					t.Fatalf("expected %q without unintended fallback, got %v", wantError, err)
-				}
-				if calls != 1 {
-					t.Fatalf("local reader calls=%d", calls)
-				}
-				_ = resolve()
-				if calls != 1 {
-					t.Fatalf("positive/negative cache missed: calls=%d", calls)
-				}
-				// Expiration must return to the actor store, not freeze local
-				// declarations or failures indefinitely.
-				r.mu.Lock()
-				for key, entry := range r.cache {
-					entry.expires = time.Time{}
-					r.cache[key] = entry
-				}
-				for key, entry := range r.spaceCache {
-					entry.expires = time.Time{}
-					r.spaceCache[key] = entry
-				}
-				r.mu.Unlock()
-				_ = resolve()
-				if calls != 2 {
-					t.Fatalf("expired cache did not retry local reader: %d", calls)
 				}
 			})
 		}

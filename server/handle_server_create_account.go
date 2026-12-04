@@ -17,6 +17,7 @@ import (
 	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/plc"
 	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
 	"golang.org/x/crypto/bcrypt"
@@ -33,6 +34,12 @@ type ComAtprotoServerCreateAccountRequest struct {
 	// PLC operation's rotationKeys, before the PDS's own rotation key, so its
 	// holder outranks the PDS for identity recovery.
 	RecoveryKey string `json:"recoveryKey" validate:"omitempty"`
+	// AlsoKnownAs are extra https URIs published in the genesis PLC
+	// operation after the at:// handle, such as an ident.link declaration
+	// that the account is an agent of a principal
+	// (https://ident.link/agent-of/<did>). Only for a new did:plc: an
+	// account bringing its own DID publishes its own document.
+	AlsoKnownAs []string `json:"alsoKnownAs" validate:"omitempty"`
 }
 
 type ComAtprotoServerCreateAccountResponse struct {
@@ -79,6 +86,16 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 		}
 	}
 
+	// Check the extra aliases before anything is claimed (an invite use, a
+	// handle), so a bad request costs nothing.
+	extraAka, err := plc.ValidateExtraAlsoKnownAs(request.AlsoKnownAs)
+	if err != nil {
+		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": err.Error()})
+	}
+	if request.Did != nil && len(extraAka) > 0 {
+		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "alsoKnownAs applies only to a new did:plc"})
+	}
+
 	var signupDid string
 	if request.Did != nil {
 		signupDid = *request.Did
@@ -98,6 +115,13 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 			return helpers.ForbiddenError(e, to.StringPtr("auth did did not match signup did"))
 		}
 	}
+
+	// An external handle has to resolve to the DID now, not per a cached answer.
+	handle, herr := s.normalizeAndValidateHandle(context.WithValue(ctx, "skip-cache", true), request.Handle, signupDid)
+	if herr != nil {
+		return herr.respond(e)
+	}
+	request.Handle = handle
 
 	// see if the handle is already taken
 	actor, err := s.getActorByHandle(ctx, request.Handle)
@@ -171,12 +195,34 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 	}
 
 	// Every account gets a dedicated #atproto_kem key for space repo MACs. A
-	// new DID publishes it in its genesis op; an account bringing its DID
-	// publishes it itself, from getRecommendedDidCredentials.
-	kemKey, kemDidKey, err := newKemKey()
-	if err != nil {
-		logger.Error("error creating kem key", "endpoint", "com.atproto.server.createAccount", "error", err)
-		return helpers.ServerError(e, nil)
+	// new DID publishes it in its genesis op. An account bringing its DID uses
+	// the key it reserved, if any, and the spaces migration publishes it once
+	// the account is activated.
+	var kemKey *atcrypto.PrivateKeyP256
+	if signupDid != "" {
+		reserved, err := s.getReservedKemKey(ctx, signupDid)
+		if err != nil {
+			logger.Error("error looking up reserved kem key", "error", err)
+		}
+		if reserved != nil {
+			if kemKey, err = atcrypto.ParsePrivateBytesP256(reserved.PrivateKey); err != nil {
+				logger.Error("error parsing reserved kem key", "error", err)
+				kemKey = nil
+			} else {
+				defer func() {
+					if err := s.deleteReservedKemKey(ctx, reserved); err != nil {
+						logger.Error("error deleting reserved kem key", "error", err)
+					}
+				}()
+			}
+		}
+	}
+	kemDidKey := ""
+	if kemKey == nil {
+		if kemKey, kemDidKey, err = newKemKey(); err != nil {
+			logger.Error("error creating kem key", "endpoint", "com.atproto.server.createAccount", "error", err)
+			return helpers.ServerError(e, nil)
+		}
 	}
 
 	if signupDid == "" {
@@ -186,7 +232,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 			}
 		}
 
-		did, op, err := s.plcClient.CreateDID(k, kemDidKey, request.RecoveryKey, request.Handle)
+		did, op, err := s.plcClient.CreateDID(k, kemDidKey, request.RecoveryKey, request.Handle, extraAka...)
 		if err != nil {
 			logger.Error("error creating operation", "endpoint", "com.atproto.server.createAccount", "error", err)
 			return helpers.ServerError(e, nil)
@@ -242,6 +288,14 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 	if err != nil {
 		logger.Error("error initializing genesis repo", "error", err)
 		return helpers.ServerError(e, nil)
+	}
+
+	// A brought DID's document doesn't name the KEM key yet.
+	if request.Did != nil {
+		if err := s.registerSpacesMigration(ctx, urepo.Did, urepo.Deactivated); err != nil {
+			logger.Error("error registering spaces migration", "error", err)
+			return helpers.ServerError(e, nil)
+		}
 	}
 
 	if urepo.Active() {

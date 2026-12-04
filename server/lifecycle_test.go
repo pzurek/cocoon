@@ -490,7 +490,7 @@ func TestSpaceFanoutCancelsActiveDelivery(t *testing.T) {
 		t.Run(fmt.Sprintf("deleted=%t", deleted), func(t *testing.T) {
 			s := newTestServer(t)
 			acct := s.createTestAccount(t, "fanout.pds.test")
-			ref, err := space.ParseRef("at://" + acct.Did + "/space/com.example.group/lifecycle")
+			ref, err := space.ParseRef("at:space/" + acct.Did + "/com.example.group/lifecycle")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -576,7 +576,7 @@ func TestSpaceWorkerCancelsDeepQueries(t *testing.T) {
 			s := newTestServer(t)
 			authority := s.createTestAccount(t, "authority.pds.test")
 			writer := s.createTestAccount(t, "writer.pds.test")
-			ref, err := space.ParseRef("at://" + authority.Did + "/space/com.example.group/lifecycle")
+			ref, err := space.ParseRef("at:space/" + authority.Did + "/com.example.group/lifecycle")
 			if err != nil {
 				t.Fatal(err)
 			}

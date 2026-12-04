@@ -154,7 +154,7 @@ func (s *Server) isSpaceOnlyBlob(ctx context.Context, did string, c cid.Cid) (bo
 }
 
 func (s *Server) handleSpaceGetBlob(e echo.Context) error {
-	p, err := s.spaceReadAuth(e)
+	p, err := s.spaceExportAuth(e)
 	if err != nil {
 		return writeSpaceResult(e, nil, err)
 	}
@@ -186,7 +186,7 @@ func (s *Server) handleSpaceGetBlob(e echo.Context) error {
 
 func (s *Server) handleSpaceListBlobs(e echo.Context) error {
 	body, err := func() (any, error) {
-		p, err := s.spaceReadAuth(e)
+		p, err := s.spaceExportAuth(e)
 		if err != nil {
 			return nil, err
 		}

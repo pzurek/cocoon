@@ -163,6 +163,31 @@ WAL/SHM files together** before selecting the verified snapshot; never mix old
 WAL files with a restored database. Production restore/cutover requires a separate
 operator decision.
 
+#### Listener Configuration
+
+`COCOON_ADDR` (or `--addr`) selects the HTTP listener. By default it is the TCP address `:8080`. To serve on a Unix domain socket instead, prefix the path with `unix:` — this replaces the TCP listener rather than adding to it, which is useful when a reverse proxy runs on the same host:
+
+```bash
+COCOON_ADDR="unix:/run/cocoon/cocoon.sock"
+```
+
+The socket's parent directory must exist and be writable, and the reverse proxy must have permission to connect to the socket. A stale socket left behind by an unclean shutdown is replaced on startup. A socket that is still in use and an existing regular file at the path are errors.
+
+> **Note**: The bundled Docker Compose files set `COCOON_ADDR` to `:8080` and proxy and health-check over TCP. To use a socket there, override `COCOON_ADDR`, share a socket directory between the Cocoon and Caddy containers, point Caddy at `unix//path/to/socket`, and change the health check.
+
+#### Handle Domains
+
+By default, handles live under the hostname (`alice.your-domain.com`). To use a separate domain for handles:
+
+```bash
+# Comma-separated, each starting with a dot (default: .<hostname>)
+COCOON_HANDLE_DOMAINS=".example.social"
+```
+
+> **Note**: The bundled Caddyfiles cover the hostname and `*.<hostname>`. For another handle domain, add it to the site address (`*.example.social`) and point a wildcard DNS record for it at the server.
+
+> **Note**: Handles are verified over HTTPS at `https://<handle>/.well-known/atproto-did`, so each handle domain needs a wildcard DNS record pointing at the server, including the default `*.<hostname>`. The bundled Docker Compose files don't pass `COCOON_HANDLE_DOMAINS` through; add it to the `cocoon` service's `environment` when you set it.
+
 #### SMTP Email Settings
 ```bash
 COCOON_SMTP_USER="your-smtp-username"
@@ -471,14 +496,12 @@ alpha's conversion of legacy policy/member tables and removal of obsolete
 notification registrations. This switch does not control automatic PLC KEM-key
 backfill or account key creation.
 
-Automatic KEM-key backfill is **off by default**. To upgrade existing accounts,
-explicitly set `COCOON_KEM_BACKFILL_ENABLED=true` (or `--kem-backfill-enabled`
-before `run`). It can publish signed PLC operations and firehose identity events
-for accounts whose PLC rotation key and current PDS match this server. Review the
-candidate release, account inventory, PLC destination and backed-up recovery keys
-before opting in; rehearse with disposable identities first. A copied database
-with real keys and network access is not an isolated test. New-account key
-creation and user-requested identity operations are unaffected by this setting.
+Automatic KEM-key publication follows upstream and is **enabled by default**.
+`COCOON_SPACES_MIGRATION` replaces `COCOON_KEM_BACKFILL_ENABLED`, which is no longer
+read. Set it to `disabled` to pause publication or `complete` once all account
+keys are published. The publisher can send signed PLC operations and firehose
+identity events. Rehearse with disposable identities and isolated networking;
+a copied database with real keys and network access is not an isolated test.
 
 - [x] `com.atproto.space.createRecord`, `putRecord`, `deleteRecord`, `applyWrites`, `clearRecords`
 - [x] `com.atproto.space.getRecord`, `listRecords`, `listRepoOps`, `getLatestCommit`, `getRepo`, `listSpaces`

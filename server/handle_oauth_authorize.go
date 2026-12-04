@@ -236,7 +236,7 @@ type OauthAuthorizePostRequest struct {
 func (s *Server) handleOauthAuthorizePost(e echo.Context) error {
 	// SameSite cookies alone do not protect against a sibling subdomain.
 	// Check before accepting OR rejecting, and before touching the request.
-	if !isSameOriginRequest(e) {
+	if !s.isSameOriginRequest(e) {
 		return e.JSON(http.StatusForbidden, map[string]string{"error": "Forbidden"})
 	}
 

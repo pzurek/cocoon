@@ -78,7 +78,7 @@ func TestCLILifecycle(t *testing.T) {
 				"--did", "did:web:pds.test", "--hostname", "pds.test", "--contact-email", "admin@pds.test",
 				"--admin-password", "synthetic-admin-password", "--session-secret", "synthetic-session-secret",
 				"--rotation-key-path", filepath.Join(dir, "rotation"), "--jwk-path", filepath.Join(dir, "jwk"),
-				"--spaces-enabled=false", "--kem-backfill-enabled=false", "--metrics-listen-address", "", "run")
+				"--spaces-enabled=false", "--metrics-listen-address", "", "run")
 			cmd.Dir = dir
 			for _, entry := range os.Environ() {
 				if !strings.HasPrefix(entry, "COCOON_") && !strings.HasPrefix(entry, "DATABASE_URL=") {

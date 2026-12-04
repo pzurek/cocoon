@@ -37,15 +37,13 @@ func browserSecurityHeaders(next echo.HandlerFunc) echo.HandlerFunc {
 // from sibling subdomains. An explicit null, malformed, or foreign Origin must
 // not fall back to Referer. Missing both headers fails closed.
 //
-// e.Scheme supports TLS termination through Echo's forwarded-proto handling.
-// As with secure redirects elsewhere, the trusted edge must overwrite forwarded
-// scheme headers; the backend must not be directly exposed behind that edge.
-func isSameOriginRequest(e echo.Context) bool {
+// The source may match the origin the request reached, using e.Scheme (Echo
+// honors X-Forwarded-Proto only from loopback and private peers), or the PDS's
+// public https origin. The second keeps consent working behind proxies that
+// rewrite Host or don't forward the scheme; a page on another origin can't
+// send it.
+func (s *Server) isSameOriginRequest(e echo.Context) bool {
 	r := e.Request()
-	target, err := url.Parse(e.Scheme() + "://" + r.Host)
-	if err != nil {
-		return false
-	}
 	values, hasOrigin := r.Header["Origin"]
 	if !hasOrigin {
 		values = r.Header.Values("Referer")
@@ -60,6 +58,15 @@ func isSameOriginRequest(e echo.Context) bool {
 	if hasOrigin && (source.Path != "" || source.RawQuery != "" || source.ForceQuery) {
 		return false
 	}
+	for _, origin := range []string{e.Scheme() + "://" + r.Host, "https://" + s.config.Hostname} {
+		if target, err := url.Parse(origin); err == nil && sameOrigin(source, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameOrigin(source, target *url.URL) bool {
 	sourcePort, sourceOK := originPort(source)
 	targetPort, targetOK := originPort(target)
 	return sourceOK && targetOK && strings.EqualFold(source.Scheme, target.Scheme) &&

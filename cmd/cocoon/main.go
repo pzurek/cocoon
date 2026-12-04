@@ -20,6 +20,7 @@ import (
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/plc"
 	"github.com/haileyok/cocoon/server"
 	_ "github.com/joho/godotenv/autoload"
 	"github.com/lestrrat-go/jwx/v2/jwk"
@@ -39,6 +40,7 @@ func main() {
 		Flags: []cli.Flag{
 			&cli.StringFlag{
 				Name:    "addr",
+				Usage:   "TCP listen address, or unix:/path/to/socket for a Unix domain socket",
 				Value:   ":8080",
 				EnvVars: []string{"COCOON_ADDR"},
 			},
@@ -66,6 +68,11 @@ func main() {
 			&cli.StringFlag{
 				Name:    "hostname",
 				EnvVars: []string{"COCOON_HOSTNAME"},
+			},
+			&cli.StringSliceFlag{
+				Name:    "handle-domains",
+				Usage:   "domains that handles on this PDS live under, each starting with a dot (default: .<hostname>)",
+				EnvVars: []string{"COCOON_HANDLE_DOMAINS"},
 			},
 			&cli.StringFlag{
 				Name:    "rotation-key-path",
@@ -98,11 +105,6 @@ func main() {
 				EnvVars: []string{"COCOON_SPACES_ENABLED"},
 				Value:   true,
 			},
-			&cli.BoolFlag{
-				Name:    "kem-backfill-enabled",
-				Usage:   "Opt in to automatic KEM-key backfill, which may publish signed PLC identity updates",
-				EnvVars: []string{"COCOON_KEM_BACKFILL_ENABLED"},
-			},
 			&cli.Int64Flag{
 				Name:    "blob-upload-limit",
 				Usage:   "Maximum blob upload size in bytes (zero uses the default)",
@@ -125,6 +127,35 @@ func main() {
 				Name:    "backup-dir",
 				Usage:   "Directory for hourly SQLite snapshots (empty disables local backups)",
 				EnvVars: []string{"COCOON_BACKUP_DIR"},
+			},
+			&cli.StringSliceFlag{
+				Name:    "agent-principals",
+				Usage:   "DIDs of accounts here that may create agent accounts (at.hailey.cocoon.createAgent)",
+				EnvVars: []string{"COCOON_AGENT_PRINCIPALS"},
+			},
+			&cli.IntFlag{
+				Name:    "agents-per-hour",
+				Usage:   "how many agent accounts one principal may create an hour",
+				EnvVars: []string{"COCOON_AGENTS_PER_HOUR"},
+				Value:   120,
+			},
+			&cli.StringFlag{
+				Name:    "spaces-migration",
+				Usage:   "publishing of existing accounts' #atproto_kem keys: enabled, disabled or complete",
+				EnvVars: []string{"COCOON_SPACES_MIGRATION"},
+				Value:   "enabled",
+			},
+			&cli.DurationFlag{
+				Name:    "spaces-migration-publish-interval",
+				Usage:   "pause between two accounts' #atproto_kem key publishes",
+				EnvVars: []string{"COCOON_SPACES_MIGRATION_PUBLISH_INTERVAL"},
+				Value:   4500 * time.Millisecond,
+			},
+			&cli.DurationFlag{
+				Name:    "spaces-migration-jitter-window",
+				Usage:   "window the first #atproto_kem key publish starts at random within",
+				EnvVars: []string{"COCOON_SPACES_MIGRATION_JITTER_WINDOW"},
+				Value:   24 * time.Hour,
 			},
 			&cli.StringFlag{
 				Name:    "smtp-user",
@@ -283,6 +314,7 @@ var runServe = &cli.Command{
 			DatabaseURL:           cmd.String("database-url"),
 			Did:                   cmd.String("did"),
 			Hostname:              cmd.String("hostname"),
+			HandleDomains:         cmd.StringSlice("handle-domains"),
 			RotationKeyPath:       cmd.String("rotation-key-path"),
 			JwkPath:               cmd.String("jwk-path"),
 			ContactEmail:          cmd.String("contact-email"),
@@ -291,7 +323,8 @@ var runServe = &cli.Command{
 			AdminPassword:         cmd.String("admin-password"),
 			RequireInvite:         cmd.Bool("require-invite"),
 			DisableSpaces:         !cmd.Bool("spaces-enabled"),
-			KEMBackfillEnabled:    cmd.Bool("kem-backfill-enabled"),
+			AgentPrincipals:       cmd.StringSlice("agent-principals"),
+			AgentsPerHour:         cmd.Int("agents-per-hour"),
 			BlobUploadLimit:       cmd.Int64("blob-upload-limit"),
 			BlobAccountQuotaBytes: cmd.Int64("blob-account-quota-bytes"),
 			BlobServerQuotaBytes:  cmd.Int64("blob-server-quota-bytes"),
@@ -319,6 +352,11 @@ var runServe = &cli.Command{
 			PlcURL:            cmd.String("plc-url"),
 			YubicoClientID:    cmd.String("yubico-client-id"),
 			YubicoAPIKey:      cmd.String("yubico-api-key"),
+			SpacesMigration: server.SpacesMigrationConfig{
+				State:           cmd.String("spaces-migration"),
+				PublishInterval: cmd.Duration("spaces-migration-publish-interval"),
+				JitterWindow:    cmd.Duration("spaces-migration-jitter-window"),
+			},
 		})
 		if err != nil {
 			fmt.Printf("error creating cocoon: %v", err)
@@ -673,6 +711,14 @@ var runCreateAgent = &cli.Command{
 			Aliases: []string{"recovery"},
 			Usage:   "did:key held offline by the operator; placed FIRST in the genesis operation's rotationKeys",
 		},
+		&cli.StringSliceFlag{
+			Name:  "agent-of",
+			Usage: "DID of a principal the agent acts for; adds https://ident.link/agent-of/<did> to the genesis operation's alsoKnownAs (repeatable)",
+		},
+		&cli.StringSliceFlag{
+			Name:  "also-known-as",
+			Usage: "an extra https URI for the genesis operation's alsoKnownAs (repeatable)",
+		},
 		&cli.BoolFlag{
 			Name:  "no-recovery-key",
 			Usage: "explicitly create the agent without an operator recovery key (not recommended)",
@@ -701,9 +747,14 @@ var runCreateAgent = &cli.Command{
 			return fmt.Errorf("error migrating database: %w", err)
 		}
 
+		aka := cmd.StringSlice("also-known-as")
+		for _, did := range cmd.StringSlice("agent-of") {
+			aka = append(aka, plc.IdentLinkAgentOfPrefix+did)
+		}
 		res, err := s.CreateAgent(context.Background(), server.CreateAgentArgs{
 			Handle:      cmd.String("handle"),
 			RecoveryKey: recoveryKey,
+			AlsoKnownAs: aka,
 		})
 		if err != nil {
 			return fmt.Errorf("error creating agent: %w", err)
@@ -725,6 +776,7 @@ func newAgentServer(cmd *cli.Context) (*server.Server, error) {
 		DatabaseURL:       cmd.String("database-url"),
 		Did:               cmd.String("did"),
 		Hostname:          cmd.String("hostname"),
+		HandleDomains:     cmd.StringSlice("handle-domains"),
 		RotationKeyPath:   cmd.String("rotation-key-path"),
 		JwkPath:           cmd.String("jwk-path"),
 		ContactEmail:      cmd.String("contact-email"),

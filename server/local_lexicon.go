@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 
@@ -17,13 +18,16 @@ import (
 // endpoint hostname. Only an absent account permits network fallback. Inactive
 // accounts fail closed, like this PDS's unauthenticated repository reads.
 //
-// Read the durable record index and current committed MST in one transaction;
-// do not use RepoMan's mutable/staged cache or trust an orphan index entry.
+// Read the durable record index and current committed MST from one snapshot;
+// PostgreSQL's default READ COMMITTED can lose old blocks between queries
+// when a concurrent write commits. Do not use RepoMan's mutable/staged cache
+// or trust an orphan index entry.
 // The resolver applies bounded CBOR and document validation to the result.
 func (s *Server) readLocalLexicon(ctx context.Context, did syntax.DID, nsid syntax.NSID) ([]byte, bool, error) {
 	var record []byte
 	var hosted bool
-	err := s.db.Transaction(ctx, func(tx *db.DB) error {
+	err := s.db.Client().WithContext(ctx).Transaction(func(cli *gorm.DB) error {
+		tx := db.NewDB(cli)
 		var account models.Repo
 		if err := tx.First(ctx, &account, "did = ?", did.String()).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -64,7 +68,7 @@ func (s *Server) readLocalLexicon(ctx context.Context, did syntax.DID, nsid synt
 		}
 		record = raw
 		return nil
-	})
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return nil, hosted, err
 	}
