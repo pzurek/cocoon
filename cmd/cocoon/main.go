@@ -107,7 +107,7 @@ func main() {
 			},
 			&cli.Int64Flag{
 				Name:    "blob-upload-limit",
-				Usage:   "Maximum blob upload size in bytes (zero uses the default)",
+				Usage:   "maximum bytes per ordinary blob upload (0 uses the default)",
 				EnvVars: []string{"COCOON_BLOB_UPLOAD_LIMIT"},
 				Value:   server.DefaultBlobUploadLimit,
 			},

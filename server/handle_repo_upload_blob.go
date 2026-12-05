@@ -21,7 +21,7 @@ import (
 
 const (
 	blockSize                    = 0x10000
-	DefaultBlobUploadLimit int64 = 5 * 1024 * 1024
+	DefaultBlobUploadLimit int64 = 300 * 1024 * 1024
 )
 
 type ComAtprotoRepoUploadBlobResponse struct {
@@ -54,6 +54,9 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 		limit = DefaultBlobUploadLimit
 	}
 	if e.Request().ContentLength > limit {
+		if e.Request().ProtoMajor == 1 {
+			e.Response().Header().Set("Connection", "close")
+		}
 		return helpers.InputError(e, to.StringPtr("BlobTooLarge"))
 	}
 	// Spool and hash with bounded memory before creating any persistent rows.
@@ -66,12 +69,18 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 	defer os.Remove(file.Name())
 	defer file.Close()
 	hash := sha256.New()
+	// net/http closes the request body. Closing it here can block draining an
+	// unfinished upload before our temporary file is removed.
 	body := http.MaxBytesReader(e.Response(), e.Request().Body, limit)
-	defer body.Close()
 	read, err := io.Copy(io.MultiWriter(file, hash), body)
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
+			// Wrapped response writers hide net/http's requestTooLarge hook.
+			// Avoid draining unread HTTP/1 bytes before sending the rejection.
+			if e.Request().ProtoMajor == 1 {
+				e.Response().Header().Set("Connection", "close")
+			}
 			return helpers.InputError(e, to.StringPtr("BlobTooLarge"))
 		}
 		logger.Error("error reading blob", "error", err)

@@ -255,7 +255,8 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 
 		refreshHash := fmt.Sprintf("%x", sha256.Sum256([]byte(*req.RefreshToken)))
 		var oauthToken provider.OauthToken
-		if err := s.db.Raw(ctx, `SELECT * FROM oauth_tokens WHERE refresh_token = ? OR id IN
+		// token_hash is unique; a scalar subquery keeps both session lookups indexable.
+		if err := s.db.Raw(ctx, `SELECT * FROM oauth_tokens WHERE refresh_token = ? OR id =
 			(SELECT oauth_token_id FROM oauth_used_refresh_tokens WHERE token_hash = ?)`,
 			nil, *req.RefreshToken, refreshHash).Scan(&oauthToken).Error; err != nil {
 			logger.Error("error finding oauth token by refresh token", "error", err)
@@ -306,8 +307,8 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		if !slices.Contains(client.Metadata.GrantTypes, "refresh_token") {
 			return rejectRefresh(400, "invalid_grant", "Refresh token grant not allowed")
 		}
-		// The current client's lifetimes apply on upgrade, and the rotated
-		// session must bind to that authenticated key for subsequent refreshes.
+		// Apply the current client's lifetimes on upgrade and persist its
+		// authenticated key with the rotated credentials below.
 		oauthToken.ClientAuth = *clientAuth
 		ageRes := oauth.GetSessionAgeFromToken(oauthToken)
 
@@ -359,7 +360,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 
 		sessionLifetime, refreshLifetime := oauth.GetSessionLifetimes(oauthToken)
 		checkedAt := time.Now()
-		rotated := false
+		notRotated := errors.New("refresh token was not rotated")
 		err = s.db.Transaction(ctx, func(tx *db.DB) error {
 			result := tx.Exec(ctx, `UPDATE oauth_tokens
 				SET token = ?, refresh_token = ?, expires_at = ?, updated_at = ?, parameters = ?, client_auth = ?
@@ -371,24 +372,18 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 				return result.Error
 			}
 			if result.RowsAffected != 1 {
-				return nil // The failed refresh will revoke the session below.
+				return notRotated
 			}
-			// Rotation and replay history must commit together: a failure cannot
-			// publish credentials without retaining their predecessor's identity.
-			if err := tx.Create(ctx, &provider.OauthUsedRefreshToken{
-				TokenHash: refreshHash, OauthTokenID: oauthToken.ID,
-			}, nil).Error; err != nil {
-				return err
-			}
-			rotated = true
-			return nil
+			// Record the superseded token with the rotation, so new
+			// credentials are never issued without replay detection.
+			return tx.Create(ctx, &provider.OauthUsedRefreshToken{TokenHash: refreshHash, OauthTokenID: oauthToken.ID}, nil).Error
 		})
+		if errors.Is(err, notRotated) {
+			return rejectRefresh(400, "invalid_grant", "Invalid refresh token")
+		}
 		if err != nil {
 			logger.Error("error rotating token", "error", err)
 			return rejectRefresh(500, "server_error", "Unable to rotate token")
-		}
-		if !rotated {
-			return rejectRefresh(400, "invalid_grant", "Invalid refresh token")
 		}
 
 		// prob not needed

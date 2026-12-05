@@ -23,8 +23,8 @@ func (s *Server) handleServerRequestEmailConfirmation(e echo.Context) error {
 	code := fmt.Sprintf("%s-%s", helpers.RandomVarchar(5), helpers.RandomVarchar(5))
 	eat := time.Now().Add(10 * time.Minute).UTC()
 
-	// A stale request must not recreate a challenge cleared by updateEmail,
-	// including a same-address reset. Do not hold a transaction while mailing.
+	// Only replace the challenge if the mailbox, confirmation and prior
+	// challenge still match. Do not hold a transaction while mailing.
 	result := s.db.Client().WithContext(ctx).Model(&models.Repo{}).Where(map[string]any{
 		"did":                                urepo.Repo.Did,
 		"email":                              urepo.Email,

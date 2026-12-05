@@ -369,7 +369,8 @@ func TestUpdateEmailPreservesOtherFactors(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Unknown/future non-email values must not be treated as email OTP either.
-	if err := s.db.Exec(context.Background(), "UPDATE repos SET two_factor_type = ?, two_factor_failed_attempts = 3 WHERE did = ?", nil, "other", acct.Did).Error; err != nil {
+	lockedUntil := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
+	if err := s.db.Exec(context.Background(), "UPDATE repos SET two_factor_type = ?, two_factor_failed_attempts = 3, two_factor_locked_until = ? WHERE did = ?", nil, "other", lockedUntil, acct.Did).Error; err != nil {
 		t.Fatal(err)
 	}
 	for _, body := range []string{
@@ -382,7 +383,8 @@ func TestUpdateEmailPreservesOtherFactors(t *testing.T) {
 		}
 	}
 	got := emailUpdateState(t, s, acct.Did)
-	if got.TwoFactorType != "other" || got.TwoFactorFailedAttempts != 3 {
+	if got.TwoFactorType != "other" || got.TwoFactorFailedAttempts != 3 ||
+		got.TwoFactorLockedUntil == nil || !got.TwoFactorLockedUntil.Equal(lockedUntil) {
 		t.Fatal("unrelated factor state changed")
 	}
 	s.setEmailConfirmed(t, acct.Did, true)

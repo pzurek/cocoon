@@ -1,12 +1,15 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,12 +17,70 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
+	"github.com/labstack/echo/v4"
 	"github.com/multiformats/go-multihash"
 	"gorm.io/gorm"
 )
+
+func TestUploadBlobRejectsIncompleteOversizedBody(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"chunked", "Transfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n"},
+		{"known length", "Content-Length: 9\r\n\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t)
+			s.config.BlobUploadLimit = 8
+			acct := s.createTestAccount(t, "incomplete-upload.pds.test")
+			repo := mustRepoActor(t, s, acct.Did)
+			temp := t.TempDir()
+			t.Setenv("TMPDIR", temp)
+			e := echo.New()
+			done := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				c := e.NewContext(r, w)
+				c.Set("repo", repo)
+				if err := s.handleRepoUploadBlob(c); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+			conn, err := net.Dial("tcp", server.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			// Deliberately withhold the remaining body and keep the connection open.
+			if _, err := fmt.Fprint(conn, "POST / HTTP/1.1\r\nHost: test\r\n"+tc.body); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatalf("oversized upload did not receive a prompt rejection: %v", err)
+			}
+			defer resp.Body.Close()
+			var response struct{ Error string }
+			if err := json.NewDecoder(resp.Body).Decode(&response); err != nil || resp.StatusCode != 400 || response.Error != "BlobTooLarge" || !resp.Close {
+				t.Fatalf("expected BlobTooLarge and connection close: status=%d, body=%+v, close=%v, err=%v", resp.StatusCode, response, resp.Close, err)
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("upload handler stalled after rejection")
+			}
+			if files, err := os.ReadDir(temp); err != nil || len(files) != 0 {
+				t.Fatalf("upload left temporary files: %v, %v", files, err)
+			}
+		})
+	}
+}
 
 func TestUploadBlobBoundsAndAtomicity(t *testing.T) {
 	const limit = 2*blockSize + 17
@@ -319,21 +380,46 @@ func (tx commitErrorTx) Commit() error {
 
 func TestUploadBlobDefaultLimit(t *testing.T) {
 	s := newTestServer(t)
+	s.repoman = NewRepoMan(s)
 	acct := s.createTestAccount(t, "default-upload.pds.test")
-	c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.repo.uploadBlob", "", nil)
-	c.Set("repo", mustRepoActor(t, s, acct.Did))
-	c.Request().Body = io.NopCloser(bytes.NewReader(make([]byte, 5*1024*1024+1)))
-	c.Request().ContentLength = -1
-	if err := s.handleRepoUploadBlob(c); err != nil {
-		t.Fatal(err)
+	if DefaultBlobUploadLimit != 300*1024*1024 {
+		t.Fatalf("DefaultBlobUploadLimit = %d, want 300 MiB", DefaultBlobUploadLimit)
 	}
-	if w.Code != 400 {
-		t.Fatalf("status=%d, want 400: %s", w.Code, w.Body.String())
+	for _, tc := range []struct {
+		name          string
+		size, want    int
+		contentLength int64
+	}{
+		// Video uploads (forwarded by the video service) routinely exceed 5 MiB.
+		{"6 MiB video-sized upload", 6 * 1024 * 1024, 200, -1},
+		// Declared oversize is rejected before reading, so no body is needed.
+		{"declared one byte over default", 0, 400, DefaultBlobUploadLimit + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.repo.uploadBlob", "", nil)
+			c.Set("repo", mustRepoActor(t, s, acct.Did))
+			c.Request().Body = io.NopCloser(bytes.NewReader(make([]byte, tc.size)))
+			c.Request().ContentLength = tc.contentLength
+			if err := s.handleRepoUploadBlob(c); err != nil {
+				t.Fatal(err)
+			}
+			if w.Code != tc.want {
+				t.Fatalf("status=%d, want %d: %s", w.Code, tc.want, w.Body.String())
+			}
+			if tc.want == 400 {
+				var response struct {
+					Error string `json:"error"`
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || response.Error != "BlobTooLarge" {
+					t.Fatalf("expected BlobTooLarge: %s, %v", w.Body.String(), err)
+				}
+			}
+		})
 	}
-	var response struct {
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || response.Error != "BlobTooLarge" {
-		t.Fatalf("expected BlobTooLarge: %s, %v", w.Body.String(), err)
+}
+
+func TestNewRejectsNegativeBlobUploadLimit(t *testing.T) {
+	if _, err := New(&Args{BlobUploadLimit: -1}); err == nil || err.Error() != "blob upload limit must not be negative" {
+		t.Fatalf("expected negative limit rejection, got %v", err)
 	}
 }
