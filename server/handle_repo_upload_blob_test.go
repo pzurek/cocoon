@@ -192,6 +192,11 @@ func TestUploadBlobS3ConservativeCharges(t *testing.T) {
 			s := newTestServer(t)
 			s.repoman = NewRepoMan(s)
 			acct := s.createTestAccount(t, "s3upload.pds.test")
+			// Finish startup indexing before injecting a lost acknowledgment
+			// into the upload transaction, not into the upgrade transaction.
+			if err := s.migratePublicBlobIndexes(t.Context()); err != nil {
+				t.Fatal(err)
+			}
 			payload := bytes.Repeat([]byte("s3 payload"), 8193)
 			wantCID, err := cid.NewPrefixV1(cid.Raw, multihash.SHA2_256).Sum(payload)
 			if err != nil {
@@ -266,8 +271,8 @@ func TestUploadBlobS3ConservativeCharges(t *testing.T) {
 			if tc.uncertainCommit || tc.reservationCommit {
 				// Target blob publication's COMMIT, not the separate one-time
 				// legacy-index transaction that precedes any S3 publication.
-				if complete, err := s.preparePublicBlobIndex(ctx, acct.Did); err != nil || !complete {
-					t.Fatalf("prepare public blob index: complete=%v err=%v", complete, err)
+				if err := s.preparePublicBlobIndex(ctx, acct.Did); err != nil {
+					t.Fatalf("prepare public blob index: %v", err)
 				}
 				sqlDB, err := s.db.Client().DB()
 				if err != nil {

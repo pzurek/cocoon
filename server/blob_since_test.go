@@ -91,6 +91,9 @@ func TestListBlobsSinceImportAndLegacy(t *testing.T) {
 			if err := s.db.Client().Where("did = ?", account.Did).Delete(&models.PublicBlobIndex{}).Error; err != nil {
 				t.Fatal(err)
 			}
+			if err := s.migratePublicBlobIndexes(t.Context()); err != nil {
+				t.Fatal(err)
+			}
 			assertListedBlobsSince(t, s, account.Did, after, "", 10, []string{legacyCID.String()})
 			// Reproduce a populated pre-revision schema, then run the actual
 			// migration. Both historical revisions must become unknown, not NULL.

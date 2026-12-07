@@ -1,9 +1,12 @@
 package server
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
@@ -13,13 +16,58 @@ import (
 
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
-	"golang.org/x/time/rate"
+	"github.com/labstack/echo/v4"
 	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
-func TestReserveSigningKeyInputAndRate(t *testing.T) {
+func TestReserveSigningKeyRejectsIncompleteOversizedBody(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"chunked", "Transfer-Encoding: chunked\r\n\r\n25801\r\n" + strings.Repeat(" ", 150*1024+1) + "\r\n"},
+		{"known length", "Content-Length: 153601\r\n\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t)
+			e := echo.New()
+			done := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				if err := s.handleServerReserveSigningKey(e.NewContext(r, w)); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+			conn, err := net.Dial("tcp", server.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			// Keep the connection open without sending the remaining body.
+			if _, err := fmt.Fprint(conn, "POST / HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\n"+tc.body); err != nil {
+				t.Fatal(err)
+			}
+			response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatalf("oversized reservation did not receive a prompt rejection: %v", err)
+			}
+			defer response.Body.Close()
+			if response.StatusCode != 413 || !response.Close {
+				t.Fatalf("expected 413 and connection close: status=%d, close=%v", response.StatusCode, response.Close)
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("reservation handler stalled after rejection")
+			}
+		})
+	}
+}
+
+func TestReserveSigningKeyInputAndReuse(t *testing.T) {
 	for _, body := range []string{`null`, `[]`, `{"did":""}`, `{"did":"not-a-did"}`, `{"did":3}`, `{} {}`, `{} garbage`, `{"did":"did:web:` + strings.Repeat("a", 2041) + `"}`} {
 		t.Run(body, func(t *testing.T) {
 			s := newTestServer(t)
@@ -36,7 +84,7 @@ func TestReserveSigningKeyInputAndRate(t *testing.T) {
 			}
 		})
 	}
-	for _, body := range []string{`{}`, `{"did":null}`, `{}` + strings.Repeat(" ", 16*1024-2), `{"did":"did:web:` + strings.Repeat("a", 2040) + `"}`} {
+	for _, body := range []string{`{}`, `{"did":null}`, `{}` + strings.Repeat(" ", 150*1024-2), `{"did":"did:web:` + strings.Repeat("a", 2040) + `"}`} {
 		t.Run(fmt.Sprintf("valid bytes=%d", len(body)), func(t *testing.T) {
 			s := newTestServer(t)
 			c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.reserveSigningKey", body, nil)
@@ -47,37 +95,39 @@ func TestReserveSigningKeyInputAndRate(t *testing.T) {
 	}
 	t.Run("chunked oversized suffix", func(t *testing.T) {
 		s := newTestServer(t)
-		c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.reserveSigningKey", `{}`+strings.Repeat(" ", 16*1024), nil)
+		c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.reserveSigningKey", `{}`+strings.Repeat(" ", 150*1024-1), nil)
 		c.Request().ContentLength = -1
 		if err := s.handleServerReserveSigningKey(c); err != nil || w.Code != 413 {
 			t.Fatalf("oversize: %d %v", w.Code, err)
 		}
 	})
-	t.Run("generation burst and stable reuse", func(t *testing.T) {
+	t.Run("no dedicated generation limit and stable reuse", func(t *testing.T) {
 		s := newTestServer(t)
-		// Freeze replenishment so slow CI cannot refill a token mid-test.
-		s.reservationLimiter = rate.NewLimiter(0, 5)
 		var first string
-		for i := 0; i < 6; i++ {
+		for i := 0; i < 12; i++ {
 			body := fmt.Sprintf(`{"did":"did:web:reservation%d.test"}`, i)
 			c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.reserveSigningKey", body, nil)
 			if err := s.handleServerReserveSigningKey(c); err != nil {
 				t.Fatal(err)
 			}
-			want := 200
-			if i == 5 {
-				want = 429
+			if w.Code != 200 {
+				t.Fatalf("request %d: %d, want 200", i, w.Code)
 			}
-			if w.Code != want {
-				t.Fatalf("request %d: %d, want %d", i, w.Code, want)
+			var response ServerReserveSigningKeyResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || response.SigningKey == "" {
+				t.Fatalf("missing signing key: %v", err)
 			}
 			if i == 0 {
-				first = w.Body.String()
+				first = response.SigningKey
 			}
 		}
 		c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.reserveSigningKey", `{"did":"did:web:reservation0.test"}`, nil)
-		if err := s.handleServerReserveSigningKey(c); err != nil || w.Code != 200 || w.Body.String() != first {
-			t.Fatalf("reuse must not generate or rate limit: %d %v %s", w.Code, err, w.Body.String())
+		if err := s.handleServerReserveSigningKey(c); err != nil || w.Code != 200 {
+			t.Fatalf("reuse: %d %v", w.Code, err)
+		}
+		var response ServerReserveSigningKeyResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || response.SigningKey != first {
+			t.Fatalf("reuse changed signing key: %v", err)
 		}
 	})
 }
@@ -145,7 +195,8 @@ func TestReserveSigningKeyConcurrentAdmission(t *testing.T) {
 					if !sameDID {
 						rows := make([]models.ReservedKey, 9999)
 						for i := range rows {
-							rows[i] = models.ReservedKey{KeyDid: fmt.Sprintf("existing-%05d", i), CreatedAt: time.Now().Add(-time.Hour)}
+							existing := fmt.Sprintf("did:web:existing%05d.test", i)
+							rows[i] = models.ReservedKey{KeyDid: fmt.Sprintf("existing-%05d", i), Did: &existing, CreatedAt: time.Now().Add(-time.Hour)}
 						}
 						if err := s.db.Client().CreateInBatches(rows, 200).Error; err != nil {
 							t.Fatal(err)
@@ -216,7 +267,6 @@ func TestReserveSigningKeyConcurrentAdmission(t *testing.T) {
 							t.Fatal(err)
 						}
 						// Saturation does not evict an old key or prevent its reuse.
-						s.reservationLimiter = rate.NewLimiter(0, 0)
 						body, _ := json.Marshal(ServerReserveSigningKeyRequest{Did: stored.Did})
 						c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.reserveSigningKey", string(body), nil)
 						if err := s.handleServerReserveSigningKey(c); err != nil || w.Code != 200 {
@@ -224,7 +274,7 @@ func TestReserveSigningKeyConcurrentAdmission(t *testing.T) {
 						}
 						var response ServerReserveSigningKeyResponse
 						if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || response.SigningKey != stored.KeyDid {
-							t.Fatal("capacity changed existing key")
+							t.Fatal("existing key changed")
 						}
 					}
 				})
@@ -245,5 +295,82 @@ func TestReserveSigningKeyDatabaseFailure(t *testing.T) {
 	var count int64
 	if err := s.db.Client().Model(&models.ReservedKey{}).Count(&count).Error; err != nil || count != 0 {
 		t.Fatalf("failed insert left state: %d %v", count, err)
+	}
+}
+
+func countReservations(t *testing.T, s *Server, where string, args ...any) int64 {
+	t.Helper()
+	var count int64
+	if err := s.db.Client().Model(&models.ReservedKey{}).Where(where, args...).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+// Cocoon's createAccount only consumes reservations by DID, so a reservation
+// made without one is never used: it expires instead of holding capacity.
+func TestReserveSigningKeyExpiresAnonymousReservations(t *testing.T) {
+	s := newTestServer(t)
+	did := "did:web:kept.test"
+	empty := ""
+	if err := s.db.Client().Create(&[]models.ReservedKey{
+		{KeyDid: "anonymous-old", CreatedAt: time.Now().Add(-25 * time.Hour)},
+		{KeyDid: "anonymous-empty-old", Did: &empty, CreatedAt: time.Now().Add(-25 * time.Hour)},
+		{KeyDid: "anonymous-new", CreatedAt: time.Now().Add(-time.Hour)},
+		{KeyDid: "did-old", Did: &did, CreatedAt: time.Now().Add(-25 * time.Hour)},
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.reserveSigningKey", `{}`, nil)
+	if err := s.handleServerReserveSigningKey(c); err != nil || w.Code != 200 {
+		t.Fatalf("reserve: %d %v", w.Code, err)
+	}
+	if n := countReservations(t, s, "key_did IN ?", []string{"anonymous-old", "anonymous-empty-old"}); n != 0 {
+		t.Fatalf("expired anonymous reservations kept: %d", n)
+	}
+	if n := countReservations(t, s, "key_did IN ?", []string{"anonymous-new", "did-old"}); n != 2 {
+		t.Fatalf("unexpired or DID reservations removed: %d remain", n)
+	}
+}
+
+// At capacity, the oldest anonymous reservation makes room; reservations for
+// a DID are never evicted.
+func TestReserveSigningKeyEvictsAnonymousAtCapacity(t *testing.T) {
+	s := newTestServer(t)
+	rows := make([]models.ReservedKey, maxReservedSigningKeys)
+	for i := range rows {
+		rows[i] = models.ReservedKey{KeyDid: fmt.Sprintf("existing-%05d", i), CreatedAt: time.Now().Add(-time.Hour)}
+		if i >= 2 {
+			did := fmt.Sprintf("did:web:existing%05d.test", i)
+			rows[i].Did = &did
+		}
+	}
+	rows[1].CreatedAt = time.Now().Add(-2 * time.Hour) // the oldest anonymous one
+	if err := s.db.Client().CreateInBatches(rows, 200).Error; err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []struct {
+		body    string
+		code    int
+		evicted string
+	}{
+		{`{"did":"did:web:new0.test"}`, 200, "existing-00001"},
+		{`{}`, 200, "existing-00000"},
+		{`{"did":"did:web:new1.test"}`, 200, ""},
+		{`{"did":"did:web:new2.test"}`, 503, ""},
+	} {
+		c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.reserveSigningKey", want.body, nil)
+		if err := s.handleServerReserveSigningKey(c); err != nil || w.Code != want.code {
+			t.Fatalf("request %d: %d %v, want %d", i, w.Code, err, want.code)
+		}
+		if want.evicted != "" && countReservations(t, s, "key_did = ?", want.evicted) != 0 {
+			t.Fatalf("request %d did not evict %s", i, want.evicted)
+		}
+		if n := countReservations(t, s, "1 = 1"); n != maxReservedSigningKeys {
+			t.Fatalf("request %d: %d reservations, want %d", i, n, maxReservedSigningKeys)
+		}
+	}
+	if n := countReservations(t, s, "did IS NOT NULL AND did <> ''"); n != maxReservedSigningKeys {
+		t.Fatalf("a DID reservation was evicted: %d remain", n)
 	}
 }

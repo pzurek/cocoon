@@ -139,11 +139,11 @@ func (st *spaceStore) isBlobInSpace(uri, blobCid string) (bool, error) {
 // isSpaceOnlyBlob reports whether only space records reference a blob, which
 // public sync must not serve.
 func (s *Server) isSpaceOnlyBlob(ctx context.Context, did string, c cid.Cid) (bool, error) {
-	var rows []struct{ RefCount int }
-	if err := s.db.Raw(ctx, "SELECT ref_count FROM blobs WHERE did = ? AND cid = ?", nil, did, c.Bytes()).Scan(&rows).Error; err != nil {
+	var inPublic int64
+	if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM public_blob_refs WHERE did = ? AND blob_cid = ?", nil, did, c.String()).Scan(&inPublic).Error; err != nil {
 		return false, err
 	}
-	if len(rows) == 0 || rows[0].RefCount > 0 {
+	if inPublic > 0 {
 		return false, nil
 	}
 	var n int64

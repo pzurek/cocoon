@@ -159,8 +159,8 @@ func TestBlobQuotaIndependentS3Publication(t *testing.T) {
 			account := s1.createTestAccount(t, "quota-parallel.test")
 			// Complete reference indexing before the concurrency barrier; the
 			// test specifically measures publication/quota, not legacy indexing.
-			if complete, err := s1.preparePublicBlobIndex(t.Context(), account.Did); err != nil || !complete {
-				t.Fatalf("index: %v %v", complete, err)
+			if err := s1.preparePublicBlobIndex(t.Context(), account.Did); err != nil {
+				t.Fatalf("index: %v", err)
 			}
 			bothPuts := make(chan struct{})
 			var puts atomic.Int64

@@ -221,8 +221,12 @@ func TestPublicBlobIndexDeletionConcurrency(t *testing.T) {
 						t.Fatalf("delete account: %d %s %v", deleted.Code, deleted.Body.String(), err)
 					}
 					if order != "stale-upload" {
-						if err := <-listDone; err != nil || listed.Code != 400 {
-							t.Errorf("cold list after deletion: status=%d err=%v body=%s", listed.Code, err, listed.Body.String())
+						if err := <-listDone; err != nil || listed.Code != 200 {
+							t.Errorf("read-only list during deletion: status=%d err=%v body=%s", listed.Code, err, listed.Body.String())
+						}
+						var response ComAtprotoSyncListBlobsResponse
+						if err := json.Unmarshal(listed.Body.Bytes(), &response); err != nil || len(response.Cids) != 0 {
+							t.Errorf("deleted account returned references: %+v %v", response, err)
 						}
 					}
 					for _, model := range []any{&models.PublicBlobRef{}, &models.PublicBlobIndex{}, &models.Record{}, &models.Blob{}, &models.Repo{}} {

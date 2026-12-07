@@ -48,7 +48,6 @@ import (
 	"github.com/labstack/echo/v4/middleware"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	slogecho "github.com/samber/slog-echo"
-	"golang.org/x/time/rate"
 	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -100,8 +99,7 @@ type Server struct {
 	// registered by tapping them. Nil when no Yubico API key is configured.
 	yubiCloud *yubicloud.Client
 
-	repoWriteLocks     sync.Map      // DID -> *sync.Mutex; shared by writes and imports.
-	reservationLimiter *rate.Limiter // guarded by the reserved-keys write lock.
+	repoWriteLocks sync.Map // DID -> *sync.Mutex; shared by writes and imports.
 
 	// Set before accepting requests. Background work and hijacked streams are
 	// cancelled at shutdown; ordinary request contexts survive the drain.
@@ -934,6 +932,9 @@ func (s *Server) Serve(ctx context.Context) error {
 	logger.Info("migrating...")
 	if err := s.Migrate(); err != nil {
 		return fail(fmt.Errorf("startup migrations: %w", err))
+	}
+	if err := s.migratePublicBlobIndexes(ctx); err != nil {
+		return fail(fmt.Errorf("public blob index migration: %w", err))
 	}
 	// Bind synchronously: a bind failure must be returned to the caller, not
 	// panic in an unobserved goroutine or start background jobs.

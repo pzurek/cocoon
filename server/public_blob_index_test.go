@@ -119,11 +119,11 @@ func TestPublicBlobIndexLegacyBackfillBoundedAndSafe(t *testing.T) {
 	if err := s.db.Client().Model(&models.PublicBlobRef{}).Where("did = ?", account.Did).Count(&count).Error; err != nil || count != publicBlobBackfillBatch+1 {
 		t.Fatalf("backfill rows = %d, err %v", count, err)
 	}
-	e, w := newRequestContext("GET", "/xrpc/com.atproto.sync.listBlobs?did="+account.Did, "", nil)
-	if err := s.handleSyncListBlobs(e); err != nil || w.Code != 503 || w.Header().Get("Retry-After") != "1" {
-		t.Fatalf("partial index exposed: %d %s %v", w.Code, w.Body.String(), err)
+	// Startup completes every remaining batch before exposing listings.
+	if err := s.migratePublicBlobIndexes(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	// Final bounded step is driven by upload, which must seed the full count.
+	assertListedBlobsSince(t, s, account.Did, "", "", 500, []string{c.String()})
 	uploadTestBlob(t, s, account, "legacy public payload")
 	// Existing legacy rows are repaired when a touched CID is next written.
 	if _, err := indexRecords(t.Context(), s.db, account.Did, []models.Record{inserted}); err != nil {
@@ -179,7 +179,7 @@ func TestPublicBlobIndexRollback(t *testing.T) {
 	}
 }
 
-func TestPublicBlobIndexUploadBackfillRetry(t *testing.T) {
+func TestPublicBlobIndexUploadCompletesBackfill(t *testing.T) {
 	s := newTestServer(t)
 	s.repoman = NewRepoMan(s)
 	account := s.createTestAccount(t, "upload-backfill.pds.test")
@@ -197,14 +197,13 @@ func TestPublicBlobIndexUploadBackfillRetry(t *testing.T) {
 	}
 	e, w := newRequestContext("POST", "/xrpc/com.atproto.repo.uploadBlob", "backfilled upload", nil)
 	e.Set("repo", mustRepoActor(t, s, account.Did))
-	if err := s.handleRepoUploadBlob(e); err != nil || w.Code != 503 || w.Header().Get("Retry-After") != "1" {
-		t.Fatalf("upload with partial index: %d %s %v", w.Code, w.Body.String(), err)
+	if err := s.handleRepoUploadBlob(e); err != nil || w.Code != 200 {
+		t.Fatalf("upload completing index: %d %s %v", w.Code, w.Body.String(), err)
 	}
 	var count int64
-	if err := s.db.Client().Model(&models.Blob{}).Where("did = ?", account.Did).Count(&count).Error; err != nil || count != 0 {
-		t.Fatalf("partial backfill published upload: %d %v", count, err)
+	if err := s.db.Client().Model(&models.Blob{}).Where("did = ?", account.Did).Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("completed backfill did not publish upload: %d %v", count, err)
 	}
-	uploadTestBlob(t, s, account, "backfilled upload")
 	assertBlobRefs(t, s, account.Did, c, len(records))
 }
 
@@ -374,14 +373,8 @@ func TestPublicBlobIndexSyntheticCost(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	for {
-		complete, err := s.preparePublicBlobIndex(t.Context(), did)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if complete {
-			break
-		}
+	if err := s.preparePublicBlobIndex(t.Context(), did); err != nil {
+		t.Fatal(err)
 	}
 	t.Logf("one-time backfill: %d records, %s", total, time.Since(start))
 	measure := func(name string, fn func()) {
@@ -424,9 +417,6 @@ func TestPublicBlobIndexSyntheticCost(t *testing.T) {
 	measure("after traversal (10 pages incl exhausted, 0 CBOR decodes)", func() {
 		cursor := ""
 		for {
-			if complete, err := s.preparePublicBlobIndex(t.Context(), did); err != nil || !complete {
-				t.Fatalf("warm index: %v %v", complete, err)
-			}
 			page := make([]string, 0, 500)
 			if err := s.db.Raw(t.Context(), "SELECT DISTINCT blob_cid FROM public_blob_refs WHERE did = ? AND blob_cid > ? ORDER BY blob_cid LIMIT ?", nil, did, cursor, 500).Scan(&page).Error; err != nil {
 				t.Fatal(err)
@@ -454,8 +444,8 @@ func TestPublicBlobIndexSyntheticCost(t *testing.T) {
 	})
 	measure("after upload reference lookup (20 uploads, 0 CBOR decodes)", func() {
 		for range 20 {
-			if complete, err := s.preparePublicBlobIndex(t.Context(), did); err != nil || !complete {
-				t.Fatalf("warm index: %v %v", complete, err)
+			if err := s.preparePublicBlobIndex(t.Context(), did); err != nil {
+				t.Fatalf("warm index: %v", err)
 			}
 			var count int64
 			if err := s.db.Raw(t.Context(), "SELECT COUNT(*) FROM public_blob_refs WHERE did = ? AND blob_cid = ?", nil, did, target).Scan(&count).Error; err != nil || count != 1 {

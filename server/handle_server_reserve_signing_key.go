@@ -15,16 +15,19 @@ import (
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
-	"golang.org/x/time/rate"
 	"gorm.io/gorm"
 )
 
 const maxReservedSigningKeys = 10_000
 
-var (
-	errReservationCapacity = errors.New("signing key reservation capacity reached")
-	errReservationRate     = errors.New("signing key generation rate exceeded")
-)
+// createAccount consumes reservations only by DID, so one made without a DID
+// is never used. Such reservations expire, and give way at capacity, rather
+// than letting anonymous requests hold the pool and block migrations.
+const anonymousReservationTTL = 24 * time.Hour
+
+const anonymousReservation = "(did IS NULL OR did = '')"
+
+var errReservationCapacity = errors.New("signing key reservation capacity reached")
 
 type ServerReserveSigningKeyRequest struct {
 	Did *string `json:"did"`
@@ -42,12 +45,23 @@ func (s *Server) handleServerReserveSigningKey(e echo.Context) error {
 	if err != nil || mediaType != "application/json" {
 		return e.JSON(http.StatusUnsupportedMediaType, map[string]string{"error": "InvalidRequest"})
 	}
-	body := http.MaxBytesReader(e.Response(), e.Request().Body, 16*1024)
-	defer body.Close()
+	const maxBodyBytes = 150 * 1024
+	if e.Request().ContentLength > maxBodyBytes {
+		if e.Request().ProtoMajor == 1 {
+			e.Response().Header().Set("Connection", "close")
+		}
+		return e.JSON(http.StatusRequestEntityTooLarge, map[string]string{"error": "InvalidRequest"})
+	}
+	// Let net/http close the body; closing here can stall on an unfinished body.
+	body := http.MaxBytesReader(e.Response(), e.Request().Body, maxBodyBytes)
 	data, err := io.ReadAll(body)
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
+			// Echo's response wrapper hides net/http's requestTooLarge hook.
+			if e.Request().ProtoMajor == 1 {
+				e.Response().Header().Set("Connection", "close")
+			}
 			return e.JSON(http.StatusRequestEntityTooLarge, map[string]string{"error": "InvalidRequest"})
 		}
 		return helpers.InputError(e, nil)
@@ -64,9 +78,6 @@ func (s *Server) handleServerReserveSigningKey(e echo.Context) error {
 
 	unlock := s.lockRepoWrite("reserved-keys")
 	defer unlock()
-	if s.reservationLimiter == nil {
-		s.reservationLimiter = rate.NewLimiter(rate.Every(time.Second), 5)
-	}
 	var keyDid string
 	err = s.db.Transaction(ctx, func(tx *db.DB) error {
 		// Serialize before reading: PostgreSQL needs a table lock even when
@@ -89,15 +100,22 @@ func (s *Server) handleServerReserveSigningKey(e echo.Context) error {
 				return nil
 			}
 		}
+		if err := tx.Exec(ctx, "DELETE FROM reserved_keys WHERE "+anonymousReservation+" AND created_at < ?", nil, time.Now().UTC().Add(-anonymousReservationTTL)).Error; err != nil {
+			return err
+		}
 		var count int64
 		if err := tx.Client().Model(&models.ReservedKey{}).Count(&count).Error; err != nil {
 			return err
 		}
 		if count >= maxReservedSigningKeys {
-			return errReservationCapacity
-		}
-		if !s.reservationLimiter.Allow() {
-			return errReservationRate
+			need := count - maxReservedSigningKeys + 1
+			result := tx.Exec(ctx, "DELETE FROM reserved_keys WHERE key_did IN (SELECT key_did FROM reserved_keys WHERE "+anonymousReservation+" ORDER BY created_at, key_did LIMIT ?)", nil, need)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected < need {
+				return errReservationCapacity
+			}
 		}
 		k, err := atcrypto.GeneratePrivateKeyK256()
 		if err != nil {
@@ -112,10 +130,6 @@ func (s *Server) handleServerReserveSigningKey(e echo.Context) error {
 	})
 	if errors.Is(err, errReservationCapacity) {
 		return e.JSON(http.StatusServiceUnavailable, map[string]string{"error": "ReservationCapacityExceeded", "message": "New reservations are unavailable; existing reservations remain usable."})
-	}
-	if errors.Is(err, errReservationRate) {
-		e.Response().Header().Set("Retry-After", "1")
-		return e.JSON(http.StatusTooManyRequests, map[string]string{"error": "RateLimitExceeded"})
 	}
 	if err != nil {
 		logger.Error("error reserving signing key", "error", err)

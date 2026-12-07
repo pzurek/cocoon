@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
 
@@ -151,6 +152,46 @@ func TestServeListenerKeepsSocketWhenProbeIsInconclusive(t *testing.T) {
 type failingListener struct{ net.Listener }
 
 func (failingListener) Accept() (net.Conn, error) { return nil, errors.New("accept exploded") }
+
+func TestServeRefusesIncompleteBlobIndex(t *testing.T) {
+	s := newTestServer(t)
+	s.echo = echo.New()
+	account := s.createTestAccount(t, "bad-index.pds.test")
+	if err := s.db.Client().Create(&models.Record{Did: account.Did, Nsid: "app.bsky.feed.post", Rkey: "bad", Cid: "invalid", Value: []byte{0xff}}).Error; err != nil {
+		t.Fatal(err)
+	}
+	s.httpd = &http.Server{Addr: "127.0.0.1:0"}
+	s.listen = func(context.Context, string) (net.Listener, error) {
+		t.Error("opened listener after incomplete index migration")
+		return nil, errors.New("unexpected listener")
+	}
+	if err := s.Serve(context.Background()); err == nil || !strings.Contains(err.Error(), account.Did) {
+		t.Fatalf("startup error should identify the malformed account: %v", err)
+	}
+}
+
+func TestServeRefusesUnrelatedMigrationFailure(t *testing.T) {
+	s := newTestServer(t)
+	s.echo = echo.New()
+	// Keep this deployment's fail-closed startup: a complete blob index does
+	// not make another failed schema migration safe to serve.
+	for _, statement := range []string{"DROP TABLE reserved_keys", "CREATE VIEW reserved_keys AS SELECT 'test' AS did"} {
+		if err := s.db.Client().Exec(statement).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Migrate(); err == nil {
+		t.Fatal("fixture must fail schema migration")
+	}
+	s.httpd = &http.Server{Addr: "127.0.0.1:0"}
+	s.listen = func(context.Context, string) (net.Listener, error) {
+		t.Error("opened listener after failed schema migration")
+		return nil, errors.New("unexpected listener")
+	}
+	if err := s.Serve(context.Background()); err == nil || !strings.Contains(err.Error(), "startup migrations") {
+		t.Fatalf("startup did not report the schema migration failure: %v", err)
+	}
+}
 
 func TestServeReturnsHTTPServerFailure(t *testing.T) {
 	s := newTestServer(t)

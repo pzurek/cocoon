@@ -118,7 +118,7 @@ func TestCreateAccountStaging(t *testing.T) {
 				}
 				var remaining []models.ReservedKey
 				if err := s.db.Client().Find(&remaining).Error; err != nil || len(remaining) != 1 || remaining[0].KeyDid != "legacy-sibling" {
-					t.Fatalf("cleanup must remove only the consumed reservation: %v, %v", remaining, err)
+					t.Fatalf("cleanup must remove only the consumed reservation: %d remain, %v", len(remaining), err)
 				}
 			}
 			if urepo.Repo.Rev == "" {

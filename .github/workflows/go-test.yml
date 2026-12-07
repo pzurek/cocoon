@@ -20,9 +20,9 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -U cocoon -d cocoon_test"
-          --health-interval 10s
+          --health-interval 5s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 10
     env:
       CGO_ENABLED: "1"
       COCOON_TEST_POSTGRES_URL: postgres://cocoon:cocoon-test@localhost:5432/cocoon_test?sslmode=disable

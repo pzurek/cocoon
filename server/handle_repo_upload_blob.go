@@ -109,14 +109,9 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 	if urepo.Repo.TakenDown() {
 		return helpers.InputError(e, to.StringPtr("AccountTakedown"))
 	}
-	complete, err := s.preparePublicBlobIndex(ctx, urepo.Repo.Did)
-	if err != nil {
+	if err := s.preparePublicBlobIndex(ctx, urepo.Repo.Did); err != nil {
 		logger.Error("error preparing blob references", "error", err)
 		return helpers.ServerError(e, nil)
-	}
-	if !complete {
-		e.Response().Header().Set("Retry-After", "1")
-		return e.JSON(http.StatusServiceUnavailable, map[string]string{"error": "BlobIndexNotReady", "message": "legacy blob references are being indexed; retry this request"})
 	}
 	blob := models.Blob{Did: urepo.Repo.Did, Cid: c.Bytes(), CreatedAt: s.repoman.clock.Next().String(), Storage: "sqlite", QuotaBackend: s.uploadBlobBackend()}
 	s3Upload := s.s3Config != nil && s.s3Config.BlobstoreEnabled

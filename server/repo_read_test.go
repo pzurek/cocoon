@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -333,5 +334,76 @@ func TestSyncListBlobsPagination(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSyncListBlobsAfterUpgrade(t *testing.T) {
+	s, account := endpointTestServer(t)
+	// More than one backfill batch, including a malformed last record. A
+	// failed upgrade must not start serving an incomplete list.
+	for i := range 2051 {
+		_, record := blobRecord(t, fmt.Sprintf("legacy-%d", i))
+		insertTestRecord(t, s, account.Did, "app.bsky.feed.post", fmt.Sprintf("%06d", i), map[string]any(record))
+	}
+	if err := s.db.Client().Model(&models.Record{}).Where("did = ? AND rkey = ?", account.Did, "002050").Update("value", []byte{0xff}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.migratePublicBlobIndexes(t.Context()); err == nil {
+		t.Fatal("upgrade accepted malformed legacy record")
+	}
+	// Repair the bad record and resume. Previously committed batches must
+	// neither duplicate references nor omit the remaining records.
+	if err := s.db.Client().Where("did = ? AND rkey = ?", account.Did, "002050").Delete(&models.Record{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	_, record := blobRecord(t, "legacy-2050")
+	insertTestRecord(t, s, account.Did, "app.bsky.feed.post", "002050", map[string]any(record))
+	if err := s.migratePublicBlobIndexes(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.migratePublicBlobIndexes(t.Context()); err != nil {
+		t.Fatalf("repeat upgrade: %v", err)
+	}
+	// An ordinary listing must finish even while a writer holds the mutex.
+	release := sync.OnceFunc(s.lockRepoWrite(account.Did))
+	defer release()
+	var got []string
+	cursor := ""
+	for range 4 {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", "/xrpc/com.atproto.sync.listBlobs?did="+account.Did+"&limit=1000&cursor="+url.QueryEscape(cursor), nil)
+		done := make(chan struct{})
+		go func() {
+			s.echo.ServeHTTP(w, r)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			release()
+			<-done
+			t.Fatal("listing waited for the repository write lock")
+		}
+		if w.Code != 200 {
+			t.Fatalf("upgraded list: %d %s", w.Code, w.Body.String())
+		}
+		var result ComAtprotoSyncListBlobsResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, result.Cids...)
+		if result.Cursor == nil {
+			break
+		}
+		cursor = *result.Cursor
+	}
+	var want []string
+	for i := range 2051 {
+		c, _ := blobRecord(t, fmt.Sprintf("legacy-%d", i))
+		want = append(want, c.String())
+	}
+	sort.Strings(want)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("upgraded enumeration: got %d CIDs, want %d in sorted order", len(got), len(want))
 	}
 }

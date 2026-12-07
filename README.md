@@ -263,22 +263,49 @@ S3 versions and extra nested copies, externally written objects, and objects who
 metadata disappeared before accounting was introduced. Monitor and provision
 those separately; the ledger cannot reconstruct an absent historical inventory.
 
-#### Signing-Key Reservations
+#### Signing Key Reservations
 
-The public migration endpoint accepts JSON bodies up to 16 KiB. New key
-generation is limited to one per second with a burst of five per server process,
-independent of proxy/IP headers. It returns HTTP 429 when that allowance is
-exhausted. Admission stops at 10,000 stored reservations per database (HTTP 503);
-existing DID reservations remain reusable at either limit. All writers must run
-the bounded implementation for the database-wide ceiling to hold.
+`com.atproto.server.reserveSigningKey` accepts JSON bodies up to 150 KiB, matching
+the reference PDS's JSON limit, and validates the optional DID. There is no
+dedicated key-generation rate limit. Unlike the reference PDS, Cocoon caps stored
+reservations at 10,000 per database. At capacity, new reservations return HTTP 503;
+existing reservations for a DID remain reusable.
 
-Reserved private keys **do not expire**: a migrating DID may already publish one
-before account creation finishes. Failed migrations retain them, and successful
-creation removes only the consumed reservation after the same private key is
-stored in the account. Preserve/export key material before any manual cleanup;
-age alone is not evidence that deletion is safe. A public caller can eventually
-fill the bounded pool, denying new reservations; limits prevent unbounded growth,
-not all denial of service. Existing databases above the ceiling are not truncated.
+Reservations for a DID do not expire or get evicted: a migration may already have
+published the key. Failed account creation retains the reservation; successful
+creation removes only the consumed key after an identical account copy is stored.
+This protects keys but means abandoned reservations for a DID can fill the pool and
+block new migrations. Account creation only uses reservations made for a DID, so
+reservations made without one expire after 24 hours, and at capacity the oldest of
+them is removed to make room. SQLite and PostgreSQL coordinate the capacity check across processes;
+all writers must run this version for that bound to hold. These limits do not
+apply to Spaces KEM key reservations.
+
+The reference PDS can apply a shared IP limit of 3,000 requests per five minutes.
+Cocoon does not currently have that server-wide limiter; these reservation
+controls do not provide equivalent request-rate protection.
+
+#### Public Blob Listings and Index Upgrade
+
+`com.atproto.sync.listBlobs` lists distinct files referenced by public records,
+including references whose payload has not arrived yet during migration. Unused
+uploads and Space-only files are excluded. Pages use ascending CID cursors,
+default to 500 entries and accept limits from 1 to 1,000. Restart an in-progress
+listing without its old timestamp cursor after upgrading. This deployment retains
+revision filtering with `since`: references last written after that commit are
+included, along with legacy references whose historical revision is unknown.
+
+The first startup builds a persistent public-reference index before accepting
+traffic. Allow extra startup time and database space for large accounts. Progress
+commits in batches of 2,048 records; a failed upgrade resumes at the last completed
+batch. Malformed legacy records stop startup with the affected account in the
+error rather than serving an incomplete list. Stop other database writers during
+the upgrade and take a database backup before starting this version. The index
+records the repository revision it matches. Older versions do not maintain it, so
+if one runs after this version and changes an account's records, the next startup
+of this version finds the revision mismatch and rebuilds that account's index
+before serving. Normal listings do not take a repository write lock, and uploads
+no longer rescan all public records.
 
 #### S3 Storage
 

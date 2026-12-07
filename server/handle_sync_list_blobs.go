@@ -1,8 +1,6 @@
 package server
 
 import (
-	"net/http"
-
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/labstack/echo/v4"
@@ -42,27 +40,7 @@ func (s *Server) handleSyncListBlobs(e echo.Context) error {
 	// Like the reference, list distinct public-record references, not uploads.
 	// This excludes temporary/space-only blobs and includes referenced blobs
 	// even when their payload has not yet arrived during a repository migration.
-	unlock := s.lockRepoWrite(did)
-	defer unlock()
-	// The pre-lock account snapshot may predate a completed deletion. A cold
-	// list mutates the index, so revalidate before allowing any backfill.
-	urepo, err = s.getRepoActorByDid(ctx, did)
-	if err != nil {
-		logger.Error("could not find user for requested blobs", "error", err)
-		return helpers.InputError(e, nil)
-	}
-	if !urepo.Active() && e.Get("inactiveRepoRead") != urepo.Repo.Did {
-		return helpers.InputError(e, to.StringPtr("RepoDeactivated"))
-	}
-	complete, err := s.preparePublicBlobIndex(ctx, did)
-	if err != nil {
-		logger.Error("error preparing blob references", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-	if !complete {
-		e.Response().Header().Set("Retry-After", "1")
-		return e.JSON(http.StatusServiceUnavailable, map[string]string{"error": "BlobIndexNotReady", "message": "legacy blob references are being indexed; retry this request"})
-	}
+	// Startup completes the index; ordinary reads never acquire a writer lock.
 	// Seek by DID/CID; incremental reads also consult last-write revisions,
 	// never record payloads. Unknown legacy history is included conservatively.
 	cstrs := make([]string, 0, limit)
