@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 	"time"
@@ -233,5 +234,53 @@ func TestOauthSessionMiddlewareUnknownTokenReturns401(t *testing.T) {
 	}
 	if body["error"] != "invalid_token" {
 		t.Fatalf("expected error invalid_token, got %q", body["error"])
+	}
+}
+
+func TestOauthSessionMiddlewareMissingBinding(t *testing.T) {
+	s, account := endpointTestServer(t)
+	auth, form := authorizationCodeFixture(t, s, account)
+	if err := s.db.Create(t.Context(), &auth, nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, form))
+	var issued OauthTokenResponse
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &issued) != nil || issued.TokenType != "DPoP" {
+		t.Fatalf("expected a DPoP token: %d %s", w.Code, w.Body.String())
+	}
+
+	// Lose the stored binding without changing the signed access token.
+	auth.Parameters.DpopJkt = nil
+	if err := s.db.Exec(t.Context(), "UPDATE oauth_tokens SET parameters = ? WHERE token = ?", nil, auth.Parameters, issued.AccessToken).Error; err != nil {
+		t.Fatal(err)
+	}
+	seedRefreshToken(t, s, account.Did, "unrelated-session")
+
+	const path = "/xrpc/com.atproto.server.getSession"
+	const htu = "https://" + testHostname + path
+	for _, tc := range []struct {
+		name  string
+		proof string
+		want  int64
+	}{
+		{"wrong key", newTestDpopProof(t, s, http.MethodGet, htu, &issued.AccessToken), 2},
+		{"original key", newTestDpopProofWithKey(t, s, http.MethodGet, htu, &issued.AccessToken, s.privateKey), 1},
+	} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.Header.Set("Authorization", "DPoP "+issued.AccessToken)
+		r.Header.Set("DPoP", tc.proof)
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, r)
+		var body map[string]string
+		if w.Code != 401 || json.Unmarshal(w.Body.Bytes(), &body) != nil || body["error"] != "invalid_token" {
+			t.Fatalf("%s: expected 401 invalid_token, got %d %s", tc.name, w.Code, w.Body.String())
+		}
+		if n := countOauthTokens(t, s); n != tc.want {
+			t.Fatalf("%s: got %d sessions, want %d", tc.name, n, tc.want)
+		}
+	}
+	if err := s.db.First(t.Context(), &provider.OauthToken{}, "refresh_token = ?", "unrelated-session").Error; err != nil {
+		t.Fatalf("unrelated session revoked: %v", err)
 	}
 }

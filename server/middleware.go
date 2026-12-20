@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
@@ -342,7 +343,24 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 			return helpers.InputError(e, nil)
 		}
 
-		if oauthToken.Token == "" {
+		jkt := to.String(oauthToken.Parameters.DpopJkt)
+		if oauthToken.Token != "" && jkt == "" {
+			// Like the reference PDS, check the proof against the signed token
+			// before revoking a session that lost its stored binding.
+			claims := jwt.MapClaims{}
+			_, err := jwt.ParseWithClaims(accessToken, claims, func(*jwt.Token) (any, error) {
+				return s.privateKey.Public(), nil
+			}, jwt.WithValidMethods([]string{"ES256"}))
+			cnf, _ := claims["cnf"].(map[string]any)
+			if err == nil && cnf["jkt"] == proof.JKT {
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				if err := s.db.Exec(cleanupCtx, "DELETE FROM oauth_tokens WHERE token = ?", nil, accessToken).Error; err != nil {
+					logger.Error("error revoking session with missing DPoP binding", "error", err)
+				}
+			}
+		}
+		if oauthToken.Token == "" || jkt == "" {
 			e.Response().Header().Set("WWW-Authenticate", `DPoP error="invalid_token", error_description="Token is invalid"`)
 			e.Response().Header().Add("access-control-expose-headers", "WWW-Authenticate")
 			return e.JSON(401, map[string]string{
@@ -351,7 +369,7 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 			})
 		}
 
-		if *oauthToken.Parameters.DpopJkt != proof.JKT {
+		if jkt != proof.JKT {
 			logger.Error("jkt mismatch", "token", oauthToken.Parameters.DpopJkt, "proof", proof.JKT)
 			return helpers.InputError(e, to.StringPtr("dpop jkt mismatch"))
 		}
