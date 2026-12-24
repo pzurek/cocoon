@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -10,14 +11,24 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
-// scopePermission is one line on the consent page: a plain-language summary
-// of what a group of requested scopes allows, with the raw scopes kept for
-// anyone who wants to check.
+// scopePermission summarizes a group of requested scopes on the consent page,
+// with the raw scopes kept for anyone who wants to check.
 type scopePermission struct {
 	Title     string
 	Detail    string
 	Sensitive bool
 	Raw       []string
+	Records   []recordPermission
+}
+
+type recordPermission struct {
+	Name                   string
+	Create, Update, Delete bool
+}
+
+// NameParts lets the template wrap long collection names at dots.
+func (r recordPermission) NameParts() []string {
+	return strings.SplitAfter(r.Name, ".")
 }
 
 // consentScopes returns the scopes to show on the consent page and their
@@ -31,8 +42,10 @@ func (s *Server) consentScopes(ctx context.Context, scope, userDid string) ([]st
 func describeScopes(scope string) []scopePermission {
 	var (
 		out          []scopePermission
-		repo         []string
-		repoAll      bool
+		repo         []*scopes.Scope
+		fullAccess   bool
+		repoAccess   []string
+		replaceRepo  bool
 		rpc          []string
 		blob         []string
 		account      []string
@@ -60,7 +73,8 @@ func describeScopes(scope string) []scopePermission {
 		case scopes.ResourceTransition:
 			switch sc.Transition {
 			case "generic":
-				add(scopePermission{Title: "Full access to your account", Detail: "Read and write posts, likes, follows, and other data, and act on your behalf with other services. Does not include direct messages.", Sensitive: true, Raw: []string{raw}})
+				fullAccess = true
+				add(scopePermission{Title: "Full access to your account", Detail: "Read, create, update and delete posts, likes, follows and other public data. Act on your behalf with other services. Does not include direct messages.", Sensitive: true, Raw: []string{raw}})
 			case "chat.bsky":
 				add(scopePermission{Title: "Your direct messages", Detail: "Read and send Bluesky direct messages.", Sensitive: true, Raw: []string{raw}})
 			case "email":
@@ -69,17 +83,17 @@ func describeScopes(scope string) []scopePermission {
 				other = append(other, raw)
 			}
 		case scopes.ResourceRepo:
-			repo = append(repo, raw)
-			for _, c := range sc.Collections {
-				if c == "*" {
-					repoAll = true
-				}
-			}
+			repo = append(repo, sc)
 		case scopes.ResourceRPC:
 			rpc = append(rpc, raw)
 		case scopes.ResourceBlob:
 			blob = append(blob, raw)
 		case scopes.ResourceAccount:
+			if sc.Attr == "repo" {
+				repoAccess = append(repoAccess, raw)
+				replaceRepo = replaceRepo || sc.AllowsAccount("repo", "manage")
+				continue
+			}
 			if sc.AllowsAccount("status", "manage") {
 				status = append(status, raw)
 				continue
@@ -106,16 +120,18 @@ func describeScopes(scope string) []scopePermission {
 	if len(include) > 0 {
 		add(scopePermission{
 			Title:  "Permissions defined by the app's publisher",
-			Detail: "The app asked for these sets of permissions: " + strings.Join(includeNames, ", ") + ". What Cocoon could look up from them is listed below.",
+			Detail: "The app asked for these sets of permissions: " + strings.Join(includeNames, ", ") + ". This summary includes the permissions Cocoon could look up.",
 			Raw:    include,
 		})
 	}
-	if len(repo) > 0 {
-		detail := "Create, change, or delete specific kinds of records in your repository."
-		if repoAll {
-			detail = "Create, change, or delete any record in your repository."
-		}
-		add(scopePermission{Title: "Change your data", Detail: detail, Sensitive: repoAll, Raw: repo})
+	if replaceRepo {
+		// An import can replace even records the app can't edit individually.
+		add(scopePermission{Title: "Replace all your public records", Detail: "Import a new copy of your data, which can add, change or remove posts, likes, follows and data from other apps.", Sensitive: true, Raw: repoAccess})
+	} else if len(repoAccess) > 0 && !fullAccess {
+		add(scopePermission{Title: "Read your public records", Raw: repoAccess})
+	}
+	if len(repo) > 0 && !fullAccess && !replaceRepo {
+		add(describeRepoScopes(repo))
 	}
 	if len(spaces) > 0 {
 		kinds := strings.Join(spaceTypes, ", ")
@@ -146,6 +162,65 @@ func describeScopes(scope string) []scopePermission {
 		add(scopePermission{Title: "Other permissions", Raw: other})
 	}
 	return out
+}
+
+// describeRepoScopes combines grants per collection, including actions on
+// all collections regardless of where the wildcard appears in the request.
+func describeRepoScopes(repo []*scopes.Scope) scopePermission {
+	p := scopePermission{Title: "Change your public data"}
+	grants := make(map[string]recordPermission)
+	for _, sc := range repo {
+		p.Raw = append(p.Raw, sc.Raw)
+		create := slices.Contains(sc.Actions, "create")
+		update := slices.Contains(sc.Actions, "update")
+		remove := slices.Contains(sc.Actions, "delete")
+		for _, collection := range sc.Collections {
+			g := grants[collection]
+			g.Create = g.Create || create
+			g.Update = g.Update || update
+			g.Delete = g.Delete || remove
+			grants[collection] = g
+		}
+	}
+
+	all, wildcard := grants["*"]
+	if wildcard {
+		p.Sensitive = true
+		p.Detail = "Includes posts, likes, follows and data from other apps."
+		if all.Create && all.Update && all.Delete {
+			p.Title = "Create, update and delete all kinds of public records"
+			return p
+		}
+	}
+	for _, collection := range slices.Sorted(maps.Keys(grants)) {
+		row := grants[collection]
+		row.Create = row.Create || all.Create
+		row.Update = row.Update || all.Update
+		row.Delete = row.Delete || all.Delete
+		switch collection {
+		case "*":
+			row.Name = "Any type"
+			if len(grants) > 1 {
+				row.Name = "All other types"
+			}
+		case postCollection:
+			row.Name = "Posts"
+		case profileCollection:
+			row.Name = "Profile"
+		case "app.bsky.feed.like":
+			row.Name = "Likes"
+		case "app.bsky.feed.repost":
+			row.Name = "Reposts"
+		case "app.bsky.graph.follow":
+			row.Name = "Follows"
+		case "app.bsky.graph.block":
+			row.Name = "Blocks"
+		default:
+			row.Name = collection
+		}
+		p.Records = append(p.Records, row)
+	}
+	return p
 }
 
 // renderMessage shows a simple page for errors a person can act on, such as

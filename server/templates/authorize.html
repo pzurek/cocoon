@@ -64,12 +64,34 @@
         <div class="label">This will allow {{ .AppName }} to:</div>
         <ul class="perms">
           {{ range .Permissions }}
-          <li class="{{ if .Sensitive }}perm-sensitive{{ end }}">
+          <li class="{{ if .Sensitive }}perm-sensitive{{ end }}{{ if .Records }} perm-records{{ end }}">
             <span class="perm-icon" aria-hidden="true">{{ if .Sensitive }}!{{ else }}&#10003;{{ end }}</span>
             <div>
-              <div class="perm-title">{{ .Title }}</div>
+              <div class="perm-title">{{ if .Sensitive }}<span class="visually-hidden">Warning: </span>{{ end }}{{ .Title }}</div>
               {{ if .Detail }}<div class="perm-detail">{{ .Detail }}</div>{{ end }}
             </div>
+            {{ if .Records }}
+            <table class="record-perms" aria-label="{{ .Title }}">
+              <thead>
+                <tr>
+                  <th scope="col">Data</th>
+                  <th scope="col">Create</th>
+                  <th scope="col">Update</th>
+                  <th scope="col">Delete</th>
+                </tr>
+              </thead>
+              <tbody>
+                {{ range .Records }}
+                <tr>
+                  <th scope="row" aria-label="{{ .Name }}">{{ range $i, $part := .NameParts }}{{ if $i }}<wbr>{{ end }}{{ $part }}{{ end }}</th>
+                  {{ template "record-action" .Create }}
+                  {{ template "record-action" .Update }}
+                  {{ template "record-action" .Delete }}
+                </tr>
+                {{ end }}
+              </tbody>
+            </table>
+            {{ end }}
           </li>
           {{ end }}
         </ul>
@@ -96,3 +118,11 @@
     </main>
   </body>
 </html>
+
+{{ define "record-action" }}
+  {{ if . }}
+  <td class="allowed"><span aria-hidden="true">&#10003;</span><span class="visually-hidden">Allowed</span></td>
+  {{ else }}
+  <td><span aria-hidden="true">&ndash;</span><span class="visually-hidden">Not allowed</span></td>
+  {{ end }}
+{{ end }}

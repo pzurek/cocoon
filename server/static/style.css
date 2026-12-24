@@ -820,6 +820,57 @@ button.block,
   color: var(--muted);
   font-size: 0.86rem;
 }
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.perms .perm-records {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  row-gap: 0.4rem;
+}
+.record-perms {
+  grid-column: 1 / -1;
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  text-align: center;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+.record-perms th {
+  font-weight: 500;
+  padding: 0.35rem 0;
+}
+.record-perms th:first-child {
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.record-perms th + th {
+  width: 20%;
+}
+.record-perms tbody tr {
+  border-top: 1px solid var(--border);
+}
+.record-perms td {
+  font-size: 0.93rem;
+  font-weight: 700;
+}
+.record-perms .allowed {
+  color: var(--accent-hover);
+}
+@media (max-width: 390px) {
+  .auth-card:has(.record-perms) {
+    padding-inline: 0.875rem;
+  }
+  .record-perms th + th {
+    width: 3rem;
+  }
+}
 .disclosure {
   margin-bottom: 1.25rem;
   font-size: 0.86rem;

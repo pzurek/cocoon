@@ -682,11 +682,11 @@ func TestDescribeScopes(t *testing.T) {
 		titles = append(titles, p.Title)
 	}
 	got := strings.Join(titles, "|")
-	want := "Know who you are|Full access to your account|Change your data|Deactivate your account|Other permissions"
+	want := "Know who you are|Full access to your account|Deactivate your account|Other permissions"
 	if got != want {
 		t.Fatalf("titles = %q, want %q", got, want)
 	}
-	if !perms[1].Sensitive || !perms[3].Sensitive || perms[0].Sensitive {
+	if !perms[1].Sensitive || !perms[2].Sensitive || perms[0].Sensitive {
 		t.Fatal("full access and deactivation should be marked sensitive, identity should not")
 	}
 }
